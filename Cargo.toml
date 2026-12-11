@@ -35,6 +35,11 @@ test-delay = []
 # The toolchain probe (SilverScript + rusty-kaspa v2.0.1) lives in its own crate
 # so the root stays zero-dep. default-members lists both so CI's bare
 # `cargo build`/`cargo test` (no --workspace flag) build and test both.
+#
+# tools/vector-gen prints kastle-mobile's v3 vault vectors. It is a member (so
+# it shares this Cargo.lock and therefore the exact compiler pin) but not a
+# default member, so CI's bare `cargo build`/`cargo test` does not change.
+# Run: cargo +1.97.1 run --release --locked -q -p vector-gen
 [workspace]
-members = ["tools/sil-compile-check"]
+members = ["tools/sil-compile-check", "tools/vector-gen"]
 default-members = [".", "tools/sil-compile-check"]

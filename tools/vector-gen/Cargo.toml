@@ -1,0 +1,16 @@
+[package]
+name = "vector-gen"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Prints kastle-mobile's lib/vault/__tests__/poc-v3-vectors.json from this checkout's v3 template"
+
+# Same pins as the root crate, so the vectors come from the exact compiler and
+# address code the POC tests run against. Every crate below is already in the
+# workspace Cargo.lock: building this adds no new crate to the lock, only this
+# package's entry.
+[dependencies]
+covenant-poc = { path = "../.." }
+silverscript-lang = { git = "https://github.com/kaspanet/silverscript", rev = "faaa074915edd1e885e4dd552051e348d1854c87" }
+kaspa-txscript = { git = "https://github.com/kaspanet/rusty-kaspa", tag = "v2.0.1" }
+kaspa-addresses = { git = "https://github.com/kaspanet/rusty-kaspa", tag = "v2.0.1" }
