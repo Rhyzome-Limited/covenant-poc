@@ -11,7 +11,7 @@ use covenant_poc::derive::{
 };
 use covenant_poc::template::{
     build_redeem_script, build_redeem_script_v2, build_redeem_script_v3, p2sh_address, spk_bytes,
-    Delay, VaultParams, VaultParamsV2, VaultParamsV3,
+    Delay, VaultParams, VaultParamsV2, VaultParamsV3, MAX_FEE_SOMPI,
 };
 use kaspa_addresses::Address;
 use kaspa_bip32::secp256k1::{schnorr, Keypair, Message, Secp256k1, XOnlyPublicKey};
@@ -95,7 +95,42 @@ fn spend_outputs(
     Result<(), TxScriptError>,
     Option<(schnorr::Signature, Message)>,
 ) {
-    assert!(outputs.iter().map(|(_, v)| v).sum::<u64>() <= VAULT_AMOUNT);
+    spend_inputs(branch, &[In::Vault(VAULT_AMOUNT)], outputs, sequence)
+}
+
+/// One input of a spend, in tx order.
+#[derive(Clone, Copy)]
+enum In {
+    /// A UTXO locked to this vault's P2SH, holding this amount. The engine runs
+    /// on every one of these.
+    Vault(u64),
+    /// A UTXO the attacker owns (pay-to-pubkey), holding this amount. Its own
+    /// script is not executed here: only its amount is visible to the vault
+    /// script through introspection.
+    Foreign(u64),
+}
+
+/// Spend the given inputs (in order) to the given outputs, with the same
+/// `sequence` on every input. Runs the engine on EVERY vault input; the verdict
+/// is the first vault input that fails, or Ok. For clawback, each vault input
+/// carries its own owner signature over SIG_HASH_ALL; the returned proof is the
+/// one for the first vault input.
+fn spend_inputs(
+    branch: Branch,
+    inputs: &[In],
+    outputs: &[(&str, u64)],
+    sequence: u64,
+) -> (
+    Result<(), TxScriptError>,
+    Option<(schnorr::Signature, Message)>,
+) {
+    let total_in: u64 = inputs
+        .iter()
+        .map(|i| match *i {
+            In::Vault(v) | In::Foreign(v) => v,
+        })
+        .sum();
+    assert!(outputs.iter().map(|(_, v)| v).sum::<u64>() <= total_in);
     let p = params();
     let redeem = build_redeem_script_v3(&p);
 
@@ -108,6 +143,7 @@ fn spend_outputs(
             p.owner_pubkey.clone().into(),
             spk_bytes(&p.destination_address).into(),
             p.delay.relative_units().into(),
+            MAX_FEE_SOMPI.into(),
         ],
         CompileOptions::default(),
     )
@@ -117,18 +153,39 @@ fn spend_outputs(
         "template.rs must bind args in order"
     );
 
-    let utxo = UtxoEntry::new(
-        VAULT_AMOUNT,
-        pay_to_script_hash_script(&redeem),
-        VAULT_BLOCK_DAA,
-        false,
-        None,
-    );
-    let input = TransactionInput::new(
-        TransactionOutpoint::new(TransactionId::from_bytes([7u8; 32]), 0),
-        vec![],
-        sequence,
-        1,
+    let attacker_spk = pay_to_address_script(&Address::try_from(attacker().as_str()).unwrap());
+    let utxos: Vec<UtxoEntry> = inputs
+        .iter()
+        .map(|i| match *i {
+            In::Vault(v) => UtxoEntry::new(
+                v,
+                pay_to_script_hash_script(&redeem),
+                VAULT_BLOCK_DAA,
+                false,
+                None,
+            ),
+            In::Foreign(v) => UtxoEntry::new(v, attacker_spk.clone(), VAULT_BLOCK_DAA, false, None),
+        })
+        .collect();
+    let tx_inputs = (0..inputs.len())
+        .map(|i| {
+            TransactionInput::new(
+                TransactionOutpoint::new(TransactionId::from_bytes([7u8 + i as u8; 32]), 0),
+                vec![],
+                sequence,
+                1,
+            )
+        })
+        .collect();
+    let vault_idx: Vec<usize> = inputs
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| matches!(i, In::Vault(_)))
+        .map(|(n, _)| n)
+        .collect();
+    assert!(
+        !vault_idx.is_empty(),
+        "a spend needs at least one vault input"
     );
     let outputs = outputs
         .iter()
@@ -139,55 +196,60 @@ fn spend_outputs(
             )
         })
         .collect();
-    let tx = Transaction::new(0, vec![input], outputs, 0, SUBNETWORK_ID_NATIVE, 0, vec![]);
-    let mut tx = MutableTransaction::with_entries(tx, vec![utxo.clone()]);
+    let tx = Transaction::new(0, tx_inputs, outputs, 0, SUBNETWORK_ID_NATIVE, 0, vec![]);
+    let mut tx = MutableTransaction::with_entries(tx, utxos.clone());
     let reused = SigHashReusedValuesUnsync::new();
 
-    let (mut sigscript, proof) = match branch {
-        Branch::Clawback(secret) => {
-            let sig_hash =
-                calc_schnorr_signature_hash(&tx.as_verifiable(), 0, SIG_HASH_ALL, &reused);
-            let msg = Message::from_digest_slice(sig_hash.as_bytes().as_slice()).unwrap();
-            let keypair = Keypair::from_seckey_slice(&Secp256k1::new(), &secret).unwrap();
-            let sig = keypair.sign_schnorr(msg);
-            let mut bytes = sig.as_ref().to_vec();
-            bytes.push(SIG_HASH_ALL.to_u8());
-            let s = compiled
-                .build_sig_script("clawback", vec![bytes.into()])
-                .expect("sigscript builds");
-            (s, Some((sig, msg)))
-        }
-        Branch::Withdraw => (
-            compiled
+    // The Kaspa sighash does not cover signature scripts, so every vault
+    // input's signature can be made on the unsigned tx.
+    let mut proof = None;
+    for &idx in &vault_idx {
+        let mut sigscript = match branch {
+            Branch::Clawback(secret) => {
+                let sig_hash =
+                    calc_schnorr_signature_hash(&tx.as_verifiable(), idx, SIG_HASH_ALL, &reused);
+                let msg = Message::from_digest_slice(sig_hash.as_bytes().as_slice()).unwrap();
+                let keypair = Keypair::from_seckey_slice(&Secp256k1::new(), &secret).unwrap();
+                let sig = keypair.sign_schnorr(msg);
+                let mut bytes = sig.as_ref().to_vec();
+                bytes.push(SIG_HASH_ALL.to_u8());
+                proof.get_or_insert((sig, msg));
+                compiled
+                    .build_sig_script("clawback", vec![bytes.into()])
+                    .expect("sigscript builds")
+            }
+            Branch::Withdraw => compiled
                 .build_sig_script("withdraw", vec![])
                 .expect("sigscript builds"),
-            None,
-        ),
-        Branch::Selector(n) => {
-            assert!(
-                compiled.build_sig_script("nonexistent", vec![]).is_err(),
-                "the ABI must refuse an unknown entrypoint"
-            );
-            (ScriptBuilder::new().add_i64(n).unwrap().drain(), None)
-        }
-    };
-    sigscript.extend(ScriptBuilder::new().add_data(&redeem).unwrap().drain());
-    tx.tx.inputs[0].signature_script = sigscript;
+            Branch::Selector(n) => {
+                assert!(
+                    compiled.build_sig_script("nonexistent", vec![]).is_err(),
+                    "the ABI must refuse an unknown entrypoint"
+                );
+                ScriptBuilder::new().add_i64(n).unwrap().drain()
+            }
+        };
+        sigscript.extend(ScriptBuilder::new().add_data(&redeem).unwrap().drain());
+        tx.tx.inputs[idx].signature_script = sigscript;
+    }
 
     let tx = tx.as_verifiable();
     let sig_cache = Cache::new(10_000);
-    let mut vm = TxScriptEngine::from_transaction_input(
-        &tx,
-        &tx.inputs()[0],
-        0,
-        &utxo,
-        EngineCtx::new(&sig_cache).with_reused(&reused),
-        EngineFlags {
-            covenants_enabled: true,
-            ..Default::default()
-        },
-    );
-    (vm.execute(), proof)
+    let verdict = vault_idx.iter().try_for_each(|&idx| {
+        TxScriptEngine::from_transaction_input(
+            &tx,
+            &tx.inputs()[idx],
+            idx,
+            &utxos[idx],
+            EngineCtx::new(&sig_cache).with_reused(&reused),
+            EngineFlags {
+                covenants_enabled: true,
+                ..Default::default()
+            },
+        )
+        .execute()
+    });
+    (verdict, proof)
 }
 
 fn owner_secret() -> [u8; 32] {
@@ -402,24 +464,200 @@ fn v3_unknown_selector_rejected() {
     assert_eq!(control, Ok(()));
 }
 
-/// RESIDUAL, pinned on purpose — NOT a desired property. The count binding
-/// closes the second-OUTPUT channel. It does not bind the amount: a key thief
-/// can still pay the destination dust and leave the rest as the miner fee. That
-/// value is burned, not paid to the thief, unless the thief mines the block or
-/// has a deal with the miner. Closing it needs an amount floor
-/// (`tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value - MAX_FEE`),
-/// which needs a fee cap nobody has chosen. If that lands, flip this test.
+/// `MAX_FEE_SOMPI` as a u64 amount.
+const CAP: u64 = MAX_FEE_SOMPI as u64;
+
+/// Fee drain, withdraw branch. After the delay the branch needs no signature,
+/// only the redeem script, which any earlier spend has published. A miner pays
+/// the committed destination 1 sompi and keeps the rest as the fee. Before the
+/// fee cap this was ACCEPTED. Now REJECTED by
+/// `output[0].value >= <vault input>.value - maxFeeSompi`.
+/// Control on the same branch and sequence: the normal fee is ACCEPTED.
 #[test]
-fn v3_residual_fee_channel_not_bound() {
-    let (verdict, _) = spend_outputs(
-        Branch::Clawback(owner_secret()),
-        &[(&destination(), DUST)],
-        0,
+fn fee_drain_withdraw_rejected() {
+    let full = DELAY.relative_units() as u64;
+    let (verdict, _) = spend_outputs(Branch::Withdraw, &[(&destination(), 1)], full);
+    let err = verdict.expect_err("1 sompi to destination + rest as fee must be rejected");
+    assert!(
+        is_require_failure(&err),
+        "expected require failure, got {err:?}"
+    );
+
+    let (control, _) = spend(Branch::Withdraw, &destination(), full);
+    assert_eq!(control, Ok(()), "same branch, normal fee");
+}
+
+/// Fee drain, clawback branch: the same shape, signed with the owner key. The
+/// signature is VALID, yet the spend is REJECTED. Before the fee cap this was
+/// the pinned residual `v3_residual_fee_channel_not_bound` (ACCEPTED).
+#[test]
+fn fee_drain_clawback_rejected() {
+    let (verdict, proof) =
+        spend_outputs(Branch::Clawback(owner_secret()), &[(&destination(), 1)], 0);
+    let err = verdict.expect_err("1 sompi to destination + rest as fee must be rejected");
+    assert!(
+        is_require_failure(&err),
+        "expected require failure, got {err:?}"
+    );
+
+    let (sig, msg) = proof.unwrap();
+    let owner = derive_owner_pubkey(OWNER_SEED, 0, 0).unwrap();
+    let owner = XOnlyPublicKey::from_slice(&owner).unwrap();
+    assert_eq!(
+        Secp256k1::verification_only().verify_schnorr(&sig, &msg, &owner),
+        Ok(()),
+        "the drain carries a VALID owner signature"
+    );
+
+    let (control, _) = spend(Branch::Clawback(owner_secret()), &destination(), 0);
+    assert_eq!(control, Ok(()), "same branch, normal fee");
+}
+
+/// Boundary: fee of exactly `MAX_FEE_SOMPI` is ACCEPTED on both branches. The
+/// cap is inclusive (`>=`), not off by one.
+#[test]
+fn fee_at_cap_accepted() {
+    let full = DELAY.relative_units() as u64;
+    let dest = destination();
+    let at_cap = [(dest.as_str(), VAULT_AMOUNT - CAP)];
+
+    let (verdict, _) = spend_outputs(Branch::Withdraw, &at_cap, full);
+    assert_eq!(verdict, Ok(()), "withdraw with fee == cap");
+
+    let (verdict, _) = spend_outputs(Branch::Clawback(owner_secret()), &at_cap, 0);
+    assert_eq!(verdict, Ok(()), "clawback with fee == cap");
+}
+
+/// Boundary: fee of `MAX_FEE_SOMPI + 1` is REJECTED on both branches.
+#[test]
+fn fee_one_over_cap_rejected() {
+    let full = DELAY.relative_units() as u64;
+    let dest = destination();
+    let over = [(dest.as_str(), VAULT_AMOUNT - CAP - 1)];
+
+    let (verdict, _) = spend_outputs(Branch::Withdraw, &over, full);
+    let err = verdict.expect_err("withdraw with fee == cap + 1 must be rejected");
+    assert!(
+        is_require_failure(&err),
+        "withdraw: expected require failure, got {err:?}"
+    );
+
+    let (verdict, _) = spend_outputs(Branch::Clawback(owner_secret()), &over, 0);
+    let err = verdict.expect_err("clawback with fee == cap + 1 must be rejected");
+    assert!(
+        is_require_failure(&err),
+        "clawback: expected require failure, got {err:?}"
+    );
+}
+
+/// Input ordering. Nothing in the script pins the vault to input 0 or limits
+/// the input count, so the floor is read from the input being validated
+/// (`this.activeInputIndex`), not from `tx.inputs[0]`. Here the attacker puts
+/// one of their own UTXOs (worth exactly the cap) at input 0 and the vault at
+/// input 1, then pays the destination 1 sompi. A floor read from input 0 would
+/// be `cap - cap = 0` and ACCEPT; the real floor is `vault - cap`: REJECTED.
+/// Control: the same two inputs with the vault value forwarded are ACCEPTED, so
+/// a foreign input in front of the vault is a legal shape.
+#[test]
+fn fee_drain_vault_not_first_input_rejected() {
+    let full = DELAY.relative_units() as u64;
+    let dest = destination();
+    let inputs = [In::Foreign(CAP), In::Vault(VAULT_AMOUNT)];
+
+    let (verdict, _) = spend_inputs(Branch::Withdraw, &inputs, &[(&dest, 1)], full);
+    let err = verdict.expect_err("drain with the vault at input 1 must be rejected");
+    assert!(
+        is_require_failure(&err),
+        "expected require failure, got {err:?}"
+    );
+
+    let (control, _) = spend_inputs(
+        Branch::Withdraw,
+        &inputs,
+        &[(&dest, VAULT_AMOUNT + CAP - FEE)],
+        full,
+    );
+    assert_eq!(control, Ok(()), "vault at input 1, value forwarded");
+}
+
+/// The count check still rejects a second output on its own, before the amount
+/// check runs. Here output[0] keeps all but `FEE + DUST` (well under the cap),
+/// so the amount floor alone would pass; only `tx.outputs.length == 1` can
+/// reject. Byte order (count check before amount check in each branch) is
+/// pinned in `v3_is_v2_plus_count_and_fee_checks`.
+#[test]
+fn second_output_rejected_by_count_even_under_fee_cap() {
+    const _: () = assert!(FEE + DUST < CAP, "the split must stay under the cap");
+    let full = DELAY.relative_units() as u64;
+    let (dest, thief) = (destination(), attacker());
+    let split = [
+        (dest.as_str(), VAULT_AMOUNT - FEE - DUST),
+        (thief.as_str(), DUST),
+    ];
+
+    let (verdict, _) = spend_outputs(Branch::Withdraw, &split, full);
+    let err = verdict.expect_err("withdraw: second output must be rejected");
+    assert!(
+        is_require_failure(&err),
+        "withdraw: expected require failure, got {err:?}"
+    );
+
+    let (verdict, _) = spend_outputs(Branch::Clawback(owner_secret()), &split, 0);
+    let err = verdict.expect_err("clawback: second output must be rejected");
+    assert!(
+        is_require_failure(&err),
+        "clawback: expected require failure, got {err:?}"
+    );
+}
+
+/// Ordering probe: the count check runs BEFORE any amount is read. Both checks
+/// fail with a plain require failure on a normal two-output tx, so a normal tx
+/// cannot tell their order apart. This one can: output[0] holds 2^63 sompi,
+/// which `OpTxOutputAmount` cannot push as an i64 (`NumberTooBig`). Count first
+/// gives `VerifyError`; amount first would give `NumberTooBig`. The tx is
+/// engine-only (consensus caps amounts far below 2^63); it exists to observe
+/// which opcode fires first, on both branches.
+#[test]
+fn count_check_runs_before_amount_read() {
+    let full = DELAY.relative_units() as u64;
+    let (dest, thief) = (destination(), attacker());
+    let outputs = [(dest.as_str(), 1u64 << 63), (thief.as_str(), 1)];
+    let inputs = [In::Vault(u64::MAX)];
+
+    for (what, branch, seq) in [
+        ("withdraw", Branch::Withdraw, full),
+        ("clawback", Branch::Clawback(owner_secret()), 0),
+    ] {
+        let (verdict, _) = spend_inputs(branch, &inputs, &outputs, seq);
+        assert_eq!(
+            verdict,
+            Err(TxScriptError::VerifyError),
+            "{what}: the count check must reject before the amount is read"
+        );
+    }
+}
+
+/// RESIDUAL, pinned on purpose — NOT a desired property. The floor is per
+/// input: each vault input checks `output[0] >= its own value - cap`. Two vault
+/// UTXOs (two deposits to the same vault address) spent in one tx therefore
+/// need only `output[0] >= max(value) - cap`, and the rest of the other UTXO
+/// goes to the fee. Here: two 5 KAS vault UTXOs, one 4.9 KAS output; fee 5.1 KAS.
+/// ACCEPTED. Closing it needs either `require(tx.inputs.length == 1)` or a floor
+/// over the sum of vault inputs; neither is in this ticket. If one lands, flip
+/// this test.
+#[test]
+fn v3_residual_two_vault_inputs_fee_channel_not_bound() {
+    let full = DELAY.relative_units() as u64;
+    let (verdict, _) = spend_inputs(
+        Branch::Withdraw,
+        &[In::Vault(VAULT_AMOUNT), In::Vault(VAULT_AMOUNT)],
+        &[(&destination(), VAULT_AMOUNT - CAP)],
+        full,
     );
     assert_eq!(
         verdict,
         Ok(()),
-        "residual: dust to destination + rest as fee is still accepted"
+        "residual: two vault inputs, one capped floor, the second UTXO is fee"
     );
 }
 
@@ -432,11 +670,12 @@ fn v3_determinism_identical_script_bytes() {
     assert_eq!(s1, s2, "v3 redeem script must be byte-identical");
     assert_eq!(p2sh_address(&s1), p2sh_address(&s2));
     // Change detector: any template or compiler-pin change that moves a byte
-    // moves this address. Re-recorded on feat/vault-v3-bind-value (count check
-    // added); the pre-fix address was kaspatest:pq48d3as…0we8g.
+    // moves this address. Re-recorded on feat/vault-v3-fee-cap (fee cap added);
+    // before it: kaspatest:pqzjruhz…ujqg4 (count check, feat/vault-v3-bind-value),
+    // and before that kaspatest:pq48d3as…0we8g.
     assert_eq!(
         p2sh_address(&s1),
-        "kaspatest:pqzjruhzezpq8wmnjtvas2dy6tes9csa90pzlx5lw9zqx3466dmej8ykujqg4"
+        "kaspatest:pq07h4kmr6g2cz7sf4k38cmp7dzmdhtp3pa73nnnpfj0uf3apktsw9v6ushjz"
     );
 
     let other_owner = VaultParamsV3 {
@@ -464,19 +703,26 @@ fn v3_determinism_identical_script_bytes() {
     }
 }
 
-/// The value binding is the ONLY opcode change from the v2 sequence. Before it,
-/// v3 compiled to the same bytes as v2 with both destinations equal (the opcode
-/// sequence V4 validated on-chain). Now v3 is that v2 script with exactly one
-/// 4-byte insertion after each branch's destination check:
+/// The count and fee checks are the ONLY opcode changes from the v2 sequence.
+/// Before them, v3 compiled to the same bytes as v2 with both destinations equal
+/// (the opcode sequence V4 validated on-chain). Now v3 is that v2 script with
+/// exactly one 16-byte insertion after each branch's destination check, count
+/// check FIRST:
 ///
-///   OpTxOutputCount OP_1 OpNumEqual OpVerify   (= `require(tx.outputs.length == 1)`)
+///   OpTxOutputCount OP_1 OpNumEqual OpVerify        (= `require(tx.outputs.length == 1)`)
+///   OP_0 OpTxOutputAmount                           (= `tx.outputs[0].value`)
+///   OpTxInputIndex OpTxInputAmount                  (= `tx.inputs[this.activeInputIndex].value`)
+///   <10_000_000> OpSub OpGreaterThanOrEqual OpVerify (= `>= ... - maxFeeSompi`)
+///
+/// Order matters: OpVerify aborts on the first false, so a two-output tx fails
+/// the count check and never reaches the amount opcodes.
 ///
 /// Every other byte — selector dispatch, checkSig, destination push, the
 /// `this.age >= delay` sequence check — is unchanged and in the same order.
 /// The bytes DO change, so the P2SH address changes and the v2 TN10 receipts do
 /// NOT carry over to v3 (re-validation needed; see V3_TEMPLATE.md).
 #[test]
-fn v3_is_v2_plus_output_count_check() {
+fn v3_is_v2_plus_count_and_fee_checks() {
     let p = params();
     let v3 = build_redeem_script_v3(&p);
     let v2 = build_redeem_script_v2(&VaultParamsV2 {
@@ -485,12 +731,21 @@ fn v3_is_v2_plus_output_count_check() {
         clawback_address: p.destination_address.clone(),
         delay: p.delay,
     });
-    assert_ne!(v3, v2, "the count check must change the bytes");
+    assert_ne!(v3, v2, "the count and fee checks must change the bytes");
 
     // `<destSpk> OpEqual OpVerify` closes the destination check in each branch.
     const OP_EQUAL: u8 = 0x87;
     const OP_VERIFY: u8 = 0x69;
     const COUNT_CHECK: [u8; 4] = [0xb4, 0x51, 0x9c, 0x69];
+    // OP_0 OpTxOutputAmount OpTxInputIndex OpTxInputAmount
+    // OP_DATA_4 <10_000_000 as script num: 80 96 98 00> OpSub
+    // OpGreaterThanOrEqual OpVerify
+    const FEE_CHECK: [u8; 12] = [
+        0x00, 0xc2, 0xb9, 0xbe, 0x04, 0x80, 0x96, 0x98, 0x00, 0x94, 0xa2, 0x69,
+    ];
+    assert_eq!(MAX_FEE_SOMPI, 0x98_96_80, "FEE_CHECK pushes 10_000_000");
+    let insert: Vec<u8> = COUNT_CHECK.iter().chain(&FEE_CHECK).copied().collect();
+
     let mut dest_check = spk_bytes(&p.destination_address);
     dest_check.extend([OP_EQUAL, OP_VERIFY]);
     let ends: Vec<usize> = v2
@@ -503,10 +758,13 @@ fn v3_is_v2_plus_output_count_check() {
 
     let mut expected = v2.clone();
     for &at in ends.iter().rev() {
-        expected.splice(at..at, COUNT_CHECK);
+        expected.splice(at..at, insert.iter().copied());
     }
-    assert_eq!(v3, expected, "v3 == v2 + count check after each dest check");
-    assert_eq!(v3.len(), v2.len() + 2 * COUNT_CHECK.len());
+    assert_eq!(
+        v3, expected,
+        "v3 == v2 + (count check, then fee check) after each dest check"
+    );
+    assert_eq!(v3.len(), v2.len() + 2 * insert.len());
 }
 
 /// v1 and v2 output is unchanged by the v3 work. Literal oracles, recorded on

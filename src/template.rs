@@ -247,6 +247,16 @@ pub fn build_redeem_script_v2_from_parts(
         .script
 }
 
+/// Fee cap for every v3 spend, in sompi: 10_000_000 = 0.1 KAS. Bound as the
+/// v3 `maxFeeSompi` constructor argument; both branches require
+/// `output[0].value >= <vault input>.value - maxFeeSompi`.
+///
+/// It is a template constant, NOT a per-vault input: it is not in
+/// `VaultParamsV3`, not in the payload, and seed-only recovery does not
+/// enumerate it. Changing it moves every byte after the push, so it changes
+/// every v3 P2SH address, the same as a template edit.
+pub const MAX_FEE_SOMPI: i64 = 10_000_000;
+
 /// The three varying inputs to the otherwise-fixed v3 vault script template.
 ///
 /// v3 (ADR-007) replaces v2's two destinations with ONE: `destination_address`.
@@ -260,19 +270,21 @@ pub struct VaultParamsV3 {
 
 /// Build the v3 vault redeem script — single committed destination — by
 /// compiling the fixed v3 template with the three params bound as constructor
-/// arguments.
+/// arguments, plus the fixed `MAX_FEE_SOMPI` fee cap.
 ///
 /// Determinism: every byte is a pure function of {owner_pubkey,
-/// destination_address, delay} — template is constant, compiled in-process,
-/// same inputs → same bytes (ADR-005).
+/// destination_address, delay} — template and fee cap are constant, compiled
+/// in-process, same inputs → same bytes (ADR-005).
 pub fn build_redeem_script_v3(p: &VaultParamsV3) -> Vec<u8> {
-    // Constructor args, IN PARAMETER ORDER: (owner, destinationSpk, delay).
-    // destinationSpk is the real version||script SPK (see spk_bytes) so both
-    // `tx.outputs[0].scriptPubKey == destinationSpk` equalities can hold.
+    // Constructor args, IN PARAMETER ORDER: (owner, destinationSpk, delay,
+    // maxFeeSompi). destinationSpk is the real version||script SPK (see
+    // spk_bytes) so both `tx.outputs[0].scriptPubKey == destinationSpk`
+    // equalities can hold.
     let args: Vec<Expr> = vec![
         owner32(&p.owner_pubkey).into(),
         spk_bytes(&p.destination_address).into(),
         p.delay.relative_units().into(),
+        MAX_FEE_SOMPI.into(),
     ];
 
     compile_contract(VAULT_V3_SIL, &args, CompileOptions::default())
