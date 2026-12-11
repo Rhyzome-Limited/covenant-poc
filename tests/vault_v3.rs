@@ -550,14 +550,16 @@ fn fee_one_over_cap_rejected() {
     );
 }
 
-/// Input ordering. Nothing in the script pins the vault to input 0 or limits
-/// the input count, so the floor is read from the input being validated
-/// (`this.activeInputIndex`), not from `tx.inputs[0]`. Here the attacker puts
-/// one of their own UTXOs (worth exactly the cap) at input 0 and the vault at
-/// input 1, then pays the destination 1 sompi. A floor read from input 0 would
-/// be `cap - cap = 0` and ACCEPT; the real floor is `vault - cap`: REJECTED.
-/// Control: the same two inputs with the vault value forwarded are ACCEPTED, so
-/// a foreign input in front of the vault is a legal shape.
+/// Input ordering. The attacker puts one of their own UTXOs (worth exactly the
+/// cap) at input 0 and the vault at input 1, then pays the destination 1 sompi.
+/// A floor read from input 0 would be `cap - cap = 0` and ACCEPT. REJECTED.
+///
+/// Since `tx.inputs.length == 1`, a foreign input in front of the vault is no
+/// longer a legal shape at all: the second half, the same two inputs with the
+/// vault value forwarded, was the ACCEPTED control before the input count and
+/// is now REJECTED too. So this test no longer isolates the
+/// `this.activeInputIndex` floor (with one input the index is always 0); the
+/// input count rejects both spends first.
 #[test]
 fn fee_drain_vault_not_first_input_rejected() {
     let full = DELAY.relative_units() as u64;
@@ -571,13 +573,17 @@ fn fee_drain_vault_not_first_input_rejected() {
         "expected require failure, got {err:?}"
     );
 
-    let (control, _) = spend_inputs(
+    let (forwarded, _) = spend_inputs(
         Branch::Withdraw,
         &inputs,
         &[(&dest, VAULT_AMOUNT + CAP - FEE)],
         full,
     );
-    assert_eq!(control, Ok(()), "vault at input 1, value forwarded");
+    assert_eq!(
+        forwarded,
+        Err(TxScriptError::VerifyError),
+        "vault at input 1, value forwarded: rejected by the input count"
+    );
 }
 
 /// The count check still rejects a second output on its own, before the amount
@@ -637,28 +643,100 @@ fn count_check_runs_before_amount_read() {
     }
 }
 
-/// RESIDUAL, pinned on purpose — NOT a desired property. The floor is per
-/// input: each vault input checks `output[0] >= its own value - cap`. Two vault
-/// UTXOs (two deposits to the same vault address) spent in one tx therefore
-/// need only `output[0] >= max(value) - cap`, and the rest of the other UTXO
-/// goes to the fee. Here: two 5 KAS vault UTXOs, one 4.9 KAS output; fee 5.1 KAS.
-/// ACCEPTED. Closing it needs either `require(tx.inputs.length == 1)` or a floor
-/// over the sum of vault inputs; neither is in this ticket. If one lands, flip
-/// this test.
+/// Two vault UTXOs in one tx: REJECTED by `tx.inputs.length == 1`.
+///
+/// The fee floor is per input: each vault input checks
+/// `output[0] >= its own value - cap`. Without the input count, two vault UTXOs
+/// (two deposits to the same vault address) needed only
+/// `output[0] >= max(value) - cap`, and the whole other UTXO went to the fee.
+/// Here: two 5 KAS vault UTXOs, one 4.9 KAS output, fee 5.1 KAS, no signature
+/// (withdraw after the delay). Before the input count this exact tx was the
+/// pinned residual `v3_residual_two_vault_inputs_fee_channel_not_bound`
+/// (ACCEPTED), so the fee floor alone passes it; only the input count rejects.
+///
+/// Ordering probe: the input count runs BEFORE any amount is read. The vault
+/// inputs and output[0] hold 2^63 sompi, which `OpTxInputAmount` /
+/// `OpTxOutputAmount` cannot push as an i64 (`NumberTooBig`). Count first gives
+/// `VerifyError`; amount first would give `NumberTooBig`. The one-input control
+/// with the same amounts DOES reach the amount read and returns
+/// `NumberTooBig`, so the probe tx is live. Engine-only amounts, as in
+/// `count_check_runs_before_amount_read`.
+///
+/// Control: the one-input withdraw at the same sequence is ACCEPTED.
 #[test]
-fn v3_residual_two_vault_inputs_fee_channel_not_bound() {
+fn two_vault_inputs_rejected() {
     let full = DELAY.relative_units() as u64;
+    let dest = destination();
+
     let (verdict, _) = spend_inputs(
         Branch::Withdraw,
         &[In::Vault(VAULT_AMOUNT), In::Vault(VAULT_AMOUNT)],
-        &[(&destination(), VAULT_AMOUNT - CAP)],
+        &[(&dest, VAULT_AMOUNT - CAP)],
         full,
     );
     assert_eq!(
         verdict,
-        Ok(()),
-        "residual: two vault inputs, one capped floor, the second UTXO is fee"
+        Err(TxScriptError::VerifyError),
+        "two vault inputs must be rejected by the input count"
     );
+
+    const HUGE: u64 = 1 << 63;
+    let probe_out = [(dest.as_str(), HUGE)];
+    for (what, branch, seq) in [
+        ("withdraw", Branch::Withdraw, full),
+        ("clawback", Branch::Clawback(owner_secret()), 0),
+    ] {
+        let (verdict, _) = spend_inputs(
+            branch,
+            &[In::Vault(HUGE), In::Vault(HUGE - 1)],
+            &probe_out,
+            seq,
+        );
+        assert_eq!(
+            verdict,
+            Err(TxScriptError::VerifyError),
+            "{what}: the input count must reject before any amount is read"
+        );
+    }
+    let (live, _) = spend_inputs(Branch::Withdraw, &[In::Vault(HUGE)], &probe_out, full);
+    assert!(
+        matches!(live, Err(TxScriptError::NumberTooBig(_))),
+        "one input: the probe must reach the amount read, got {live:?}"
+    );
+
+    let (control, _) = spend(Branch::Withdraw, &dest, full);
+    assert_eq!(control, Ok(()), "one-input withdraw after the delay");
+}
+
+/// The cost of the input count, pinned: an owner cannot add a separate,
+/// non-vault input to pay the fee. Here the vault forwards its WHOLE value to the
+/// destination and a foreign UTXO (worth `FEE`) pays the fee; the fee floor
+/// alone passes (`output[0] == vault value`). REJECTED on both branches, with a
+/// valid owner signature on clawback, by `tx.inputs.length == 1`. The fee must
+/// come out of the vault UTXO itself.
+///
+/// Control: the one-input clawback (fee taken from the vault) is ACCEPTED.
+#[test]
+fn non_vault_fee_input_rejected() {
+    let full = DELAY.relative_units() as u64;
+    let dest = destination();
+    let inputs = [In::Vault(VAULT_AMOUNT), In::Foreign(FEE)];
+    let whole = [(dest.as_str(), VAULT_AMOUNT)];
+
+    for (what, branch, seq) in [
+        ("clawback", Branch::Clawback(owner_secret()), 0),
+        ("withdraw", Branch::Withdraw, full),
+    ] {
+        let (verdict, _) = spend_inputs(branch, &inputs, &whole, seq);
+        assert_eq!(
+            verdict,
+            Err(TxScriptError::VerifyError),
+            "{what}: a separate fee input must be rejected by the input count"
+        );
+    }
+
+    let (control, _) = spend(Branch::Clawback(owner_secret()), &dest, 0);
+    assert_eq!(control, Ok(()), "one-input clawback, fee from the vault");
 }
 
 /// Determinism: same inputs give identical script bytes and P2SH address; each
@@ -670,12 +748,12 @@ fn v3_determinism_identical_script_bytes() {
     assert_eq!(s1, s2, "v3 redeem script must be byte-identical");
     assert_eq!(p2sh_address(&s1), p2sh_address(&s2));
     // Change detector: any template or compiler-pin change that moves a byte
-    // moves this address. Re-recorded on feat/vault-v3-fee-cap (fee cap added);
-    // before it: kaspatest:pqzjruhz…ujqg4 (count check, feat/vault-v3-bind-value),
-    // and before that kaspatest:pq48d3as…0we8g.
+    // moves this address. Re-recorded on feat/vault-v3-fee-cap (input count
+    // added); before it: kaspatest:pq07h4km…ushjz (fee cap), kaspatest:pqzjruhz…ujqg4
+    // (output count, feat/vault-v3-bind-value), and kaspatest:pq48d3as…0we8g.
     assert_eq!(
         p2sh_address(&s1),
-        "kaspatest:pq07h4kmr6g2cz7sf4k38cmp7dzmdhtp3pa73nnnpfj0uf3apktsw9v6ushjz"
+        "kaspatest:pq7w0cygwxmw3v4xqjrp6s7tmavzspy3nvaa03plvsgn2fjnq0yjsfvyz4h9f"
     );
 
     let other_owner = VaultParamsV3 {
@@ -706,16 +784,17 @@ fn v3_determinism_identical_script_bytes() {
 /// The count and fee checks are the ONLY opcode changes from the v2 sequence.
 /// Before them, v3 compiled to the same bytes as v2 with both destinations equal
 /// (the opcode sequence V4 validated on-chain). Now v3 is that v2 script with
-/// exactly one 16-byte insertion after each branch's destination check, count
-/// check FIRST:
+/// exactly one 20-byte insertion after each branch's destination check, both
+/// count checks FIRST (output count, then input count):
 ///
 ///   OpTxOutputCount OP_1 OpNumEqual OpVerify        (= `require(tx.outputs.length == 1)`)
+///   OpTxInputCount  OP_1 OpNumEqual OpVerify        (= `require(tx.inputs.length == 1)`)
 ///   OP_0 OpTxOutputAmount                           (= `tx.outputs[0].value`)
 ///   OpTxInputIndex OpTxInputAmount                  (= `tx.inputs[this.activeInputIndex].value`)
 ///   <10_000_000> OpSub OpGreaterThanOrEqual OpVerify (= `>= ... - maxFeeSompi`)
 ///
-/// Order matters: OpVerify aborts on the first false, so a two-output tx fails
-/// the count check and never reaches the amount opcodes.
+/// Order matters: OpVerify aborts on the first false, so a two-output or
+/// two-input tx fails a count check and never reaches the amount opcodes.
 ///
 /// Every other byte — selector dispatch, checkSig, destination push, the
 /// `this.age >= delay` sequence check — is unchanged and in the same order.
@@ -737,6 +816,7 @@ fn v3_is_v2_plus_count_and_fee_checks() {
     const OP_EQUAL: u8 = 0x87;
     const OP_VERIFY: u8 = 0x69;
     const COUNT_CHECK: [u8; 4] = [0xb4, 0x51, 0x9c, 0x69];
+    const INPUT_COUNT_CHECK: [u8; 4] = [0xb3, 0x51, 0x9c, 0x69];
     // OP_0 OpTxOutputAmount OpTxInputIndex OpTxInputAmount
     // OP_DATA_4 <10_000_000 as script num: 80 96 98 00> OpSub
     // OpGreaterThanOrEqual OpVerify
@@ -744,7 +824,13 @@ fn v3_is_v2_plus_count_and_fee_checks() {
         0x00, 0xc2, 0xb9, 0xbe, 0x04, 0x80, 0x96, 0x98, 0x00, 0x94, 0xa2, 0x69,
     ];
     assert_eq!(MAX_FEE_SOMPI, 0x98_96_80, "FEE_CHECK pushes 10_000_000");
-    let insert: Vec<u8> = COUNT_CHECK.iter().chain(&FEE_CHECK).copied().collect();
+    let insert: Vec<u8> = COUNT_CHECK
+        .iter()
+        .chain(&INPUT_COUNT_CHECK)
+        .chain(&FEE_CHECK)
+        .copied()
+        .collect();
+    assert_eq!(insert.len(), 20);
 
     let mut dest_check = spk_bytes(&p.destination_address);
     dest_check.extend([OP_EQUAL, OP_VERIFY]);
@@ -762,7 +848,7 @@ fn v3_is_v2_plus_count_and_fee_checks() {
     }
     assert_eq!(
         v3, expected,
-        "v3 == v2 + (count check, then fee check) after each dest check"
+        "v3 == v2 + (output count, input count, fee check) after each dest check"
     );
     assert_eq!(v3.len(), v2.len() + 2 * insert.len());
 }

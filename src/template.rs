@@ -249,7 +249,8 @@ pub fn build_redeem_script_v2_from_parts(
 
 /// Fee cap for every v3 spend, in sompi: 10_000_000 = 0.1 KAS. Bound as the
 /// v3 `maxFeeSompi` constructor argument; both branches require
-/// `output[0].value >= <vault input>.value - maxFeeSompi`.
+/// `output[0].value >= <vault input>.value - maxFeeSompi`. Both branches also
+/// require exactly one input and one output, so this caps the whole tx fee.
 ///
 /// It is a template constant, NOT a per-vault input: it is not in
 /// `VaultParamsV3`, not in the payload, and seed-only recovery does not
