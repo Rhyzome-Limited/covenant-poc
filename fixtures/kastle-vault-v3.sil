@@ -16,34 +16,61 @@
 // A P2SH redeem script with TWO spend paths, selected at spend time:
 //
 //   clawback — owner-signed AND output[0] must pay destinationSpk AND the tx
-//              has exactly one output. The pre-delay escape hatch; it can only
-//              move funds to the committed destination.
+//              has exactly one output AND exactly one input AND the fee is at
+//              most maxFeeSompi. The pre-delay escape hatch; it can only move
+//              funds to the committed destination.
 //   withdraw — no signature, but only valid once the UTXO has aged past `delay`
 //              relative blocks AND output[0] pays destinationSpk AND the tx has
-//              exactly one output.
+//              exactly one output AND exactly one input AND the fee is at most
+//              maxFeeSompi.
 //
-// Output-count binding (`tx.outputs.length == 1`, OpTxOutputCount): without it,
-// output[0] could pay the destination dust while output[1] paid anyone the rest.
-// With it, no second output can exist, so the only output is the destination.
-// It does NOT bind the amount: value not paid to output[0] is the miner fee.
+// Count bindings (`tx.outputs.length == 1`, OpTxOutputCount, then
+// `tx.inputs.length == 1`, OpTxInputCount). Together they make every spend
+// exactly one vault UTXO -> one output, so the fee is exactly
+// input.value - output[0].value and the fee cap below bounds all of it.
+//   - Output count: without it, output[0] could pay the destination dust while
+//     output[1] paid anyone the rest.
+//   - Input count: without it, a tx could spend two vault UTXOs, and each one's
+//     fee check reads only its own value. output[0] could then keep one input
+//     minus the cap and leave the whole other input as miner fee. A foreign
+//     input is excluded the same way, so the fee cannot be topped up from
+//     outside either.
+// Cost: a vault holding several UTXOs must be spent one UTXO per transaction,
+// and an owner cannot add a separate input to pay the fee.
 //
-// The ONLY varying inputs are the three constructor parameters:
+// Fee cap (`tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value -
+// maxFeeSompi`, OpTxOutputAmount / OpTxInputAmount, 64-bit): without it, a
+// spend could pay the destination 1 sompi and leave the rest as the miner fee;
+// after the delay withdraw needs no signature, so whoever mines the block takes
+// the vault. With it, the single output keeps all but at most maxFeeSompi of
+// the single input. It runs AFTER both count checks, so a second output or a
+// second input is rejected before any amount is read. With the input count
+// bound, activeInputIndex is always 0; it is kept so the floor stays correct
+// if the input count check is ever removed.
+//
+// The ONLY varying inputs are the three per-vault constructor parameters:
 //   owner          — 32-byte x-only schnorr pubkey of the vault owner
 //   destinationSpk — the single committed target scriptPubKey (committed bytes)
 //   delay          — relative timelock in DAA/sequence units (see Delay enum)
+// maxFeeSompi is a fourth constructor parameter but NOT a per-vault input: it is
+// always template::MAX_FEE_SOMPI (10_000_000 sompi = 0.1 KAS).
 //
 // Everything else is constant, so {owner, destinationSpk, delay} fully determine
 // the redeem bytes and therefore the P2SH address (ADR-005 seed-completeness).
-contract KastleVaultV3(pubkey owner, byte[] destinationSpk, int delay) {
+contract KastleVaultV3(pubkey owner, byte[] destinationSpk, int delay, int maxFeeSompi) {
     entrypoint function clawback(sig ownerSig) {
         require(checkSig(ownerSig, owner));
         require(tx.outputs[0].scriptPubKey == destinationSpk);
         require(tx.outputs.length == 1);
+        require(tx.inputs.length == 1);
+        require(tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value - maxFeeSompi);
     }
 
     entrypoint function withdraw() {
         require(this.age >= delay);
         require(tx.outputs[0].scriptPubKey == destinationSpk);
         require(tx.outputs.length == 1);
+        require(tx.inputs.length == 1);
+        require(tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value - maxFeeSompi);
     }
 }
